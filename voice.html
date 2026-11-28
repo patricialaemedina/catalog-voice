@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Catalog Voice</title>
+  <style>
+    :root { color-scheme: light; color: #252522; background: #faf9f5; font: 17px/1.5 system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    main { max-width: 36rem; margin: clamp(2.5rem, 12vh, 7rem) auto; padding: 0 1.25rem; }
+    h1 { margin: 0; font: 500 clamp(2.4rem, 7vw, 3.3rem)/1.1 Georgia, serif; letter-spacing: -.045em; }
+    header p { margin: .7rem 0 1.8rem; color: #55544e; }
+    .recorder { border-block: 1px solid #c4c1b9; padding: 1.25rem 0; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+    button { min-height: 44px; padding: .45rem .9rem; font: inherit; border: 1px solid #89867f; border-radius: 4px; color: inherit; background: transparent; cursor: pointer; }
+    #startBtn, #stopBtn { background: #713822; border-color: #713822; color: white; }
+    button:enabled:hover { filter: brightness(.87); }
+    button:disabled { color: #77746e; border-color: #c4c1b9; cursor: default; }
+    :focus-visible { outline: 2px solid #883b20; outline-offset: 3px; }
+    #clock { margin-left: auto; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+    #status { min-height: 1.5em; margin: .75rem 0 0; font-size: .88rem; color: #55544e; }
+    figure { margin: 1.3rem 0 0; }
+    figcaption { font-weight: 600; margin-bottom: .4rem; }
+    audio { display: block; width: 100%; }
+    details { margin-top: 1.3rem; font-size: .92rem; }
+    summary { cursor: pointer; width: fit-content; padding-block: .35rem; }
+    ul { padding-left: 1.3rem; margin: .45rem 0; }
+    li { margin-block: .3rem; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Catalog Voice</h1>
+      <p>Ask about a product’s price or what’s in stock.</p>
+    </header>
+    <section class="recorder" aria-label="Voice recorder">
+      <div class="controls">
+        <button id="startBtn">Record question</button>
+        <button id="stopBtn" hidden>Stop recording</button>
+        <button id="sendBtn" disabled>Send</button>
+        <span id="clock" aria-label="Recording duration">00:00</span>
+      </div>
+      <p id="status" role="status">Ready to record.</p>
+    </section>
+    <figure id="localTrack" hidden>
+      <figcaption>Your question</figcaption>
+      <audio id="localPlayer" aria-label="Your recorded question" controls></audio>
+    </figure>
+    <figure id="remoteTrack" hidden>
+      <figcaption>Catalog reply</figcaption>
+      <audio id="remotePlayer" aria-label="Spoken catalog reply" controls></audio>
+    </figure>
+    <details>
+      <summary>Example questions</summary>
+      <ul>
+        <li>Which bags are ₱750 or less?</li>
+        <li>Which drinkware is under ₱600?</li>
+        <li>What if I include ₱600?</li>
+      </ul>
+    </details>
+  </main>
+  <script>
+(() => {
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const start = byId('startBtn'), stop = byId('stopBtn'), send = byId('sendBtn');
+  const local = byId('localPlayer'), remote = byId('remotePlayer');
+  let phase = 'idle', sessionId, recorder, blob, started, timer;
+  let replyReceived = false;
+
+  function getSessionId() {
+    if (sessionId) return sessionId;
+    try { sessionId = sessionStorage.getItem('productAgentSessionId'); } catch {}
+    if (!sessionId) {
+      sessionId = crypto.randomUUID();
+      try { sessionStorage.setItem('productAgentSessionId', sessionId); } catch {}
+    }
+    return sessionId;
+  }
+
+  function state(next, message) {
+    phase = next;
+    byId('status').textContent = message;
+    stop.hidden = next !== 'recording';
+    start.hidden = next === 'recording';
+    start.disabled = ['requesting','stopping','sending'].includes(next);
+    send.disabled = !blob || replyReceived || !['ready','idle'].includes(next);
+  }
+  function clock() {
+    const secs = Math.floor((performance.now()-started)/1000);
+    byId('clock').textContent = [Math.floor(secs/60),secs%60].map(x=>String(x).padStart(2,'0')).join(':');
+  }
+  function player(el, track, audio) {
+    const previous = el.getAttribute('src');
+    el.pause();
+    if (audio) el.src = URL.createObjectURL(audio);
+    else { el.removeAttribute('src'); el.load(); }
+    if (previous) URL.revokeObjectURL(previous);
+    byId(track).hidden = !audio;
+  }
+  async function record() {
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      state('idle','Open this page over HTTPS or localhost in a browser with microphone support.'); return;
+    }
+    local.pause(); remote.pause(); state('requesting','Waiting for microphone permission…');
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      const type = ['audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus','audio/mp4'].find(t=>MediaRecorder.isTypeSupported(t));
+      recorder = new MediaRecorder(stream,type ? {mimeType:type} : undefined);
+      const chunks = [];
+      let failed = false;
+      recorder.ondataavailable = e => { if(e.data.size) chunks.push(e.data); };
+      recorder.onerror = () => {
+        failed = true; stream.getTracks().forEach(t=>t.stop()); clearInterval(timer);
+        state('idle','Recording interrupted. Try recording again.');
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach(t=>t.stop()); clearInterval(timer);
+        if (failed) return;
+        clock();
+        blob = new Blob(chunks,{type:recorder.mimeType || chunks[0]?.type || 'audio/webm'});
+        if (!blob.size) { blob = null; state('idle','No audio captured. Try recording again.'); return; }
+        player(local,'localTrack',blob);
+        state('ready','Recording ready. Preview it or send your question.');
+      };
+      recorder.start();
+      blob = null; replyReceived = false;
+      player(local,'localTrack',null); player(remote,'remoteTrack',null);
+      started = performance.now(); clock(); timer = setInterval(clock,250);
+      state('recording','Recording your question…'); stop.focus();
+    } catch (err) {
+      stream?.getTracks().forEach(t=>t.stop()); clearInterval(timer);
+      state(blob?'ready':'idle',err.name === 'NotAllowedError' ? 'Microphone access was denied. Allow it in your browser and try again.' : 'Could not start the microphone. Check your input device and try again.');
+    }
+  }
+  async function submit() {
+    if (!blob || phase === 'sending') return;
+    local.pause(); state('sending','Searching the catalog and preparing your audio reply…');
+    try {
+      const endpoint = new URL('/api/voice', window.location.origin);
+      endpoint.searchParams.set('sessionId',getSessionId());
+      const form = new FormData();
+      const ext = blob.type.includes('mp4')?'m4a':blob.type.includes('ogg')?'ogg':'webm';
+      form.append('audio',blob,'recording.'+ext);
+      const response = await fetch(endpoint,{method:'POST',body:form});
+      if (!response.ok) throw new Error('Catalog request failed (HTTP '+response.status+').');
+      const audio = await response.blob();
+      if (!audio.size || (audio.type && !audio.type.startsWith('audio/') && !audio.type.startsWith('application/octet-stream'))) throw new Error('The catalog returned no playable audio.');
+      player(remote,'remoteTrack',audio); replyReceived = true;
+      state('ready','Reply ready. Record a follow-up whenever you like.');
+      try { await remote.play(); } catch { if (replyReceived && phase==='ready') state('ready','Reply ready. Press play to listen.'); }
+    } catch (err) {
+      state('ready',(err instanceof TypeError ? 'Could not reach the catalog. Check the connection and try again.' : err.message)+' You can retry this recording.');
+    }
+  }
+  start.addEventListener('click',record);
+  stop.addEventListener('click',()=>{ if(recorder?.state==='recording'){ state('stopping','Finishing recording…'); recorder.stop(); } });
+  send.addEventListener('click',submit);
+})();
+</script>
+</body>
+</html>
