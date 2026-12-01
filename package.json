@@ -1,0 +1,7 @@
+{
+  "name": "catalog-voice",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}
